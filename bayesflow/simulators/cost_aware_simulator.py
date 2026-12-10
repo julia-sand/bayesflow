@@ -37,6 +37,22 @@ class CostAwareSimulator(Simulator):
         self.prior = prior
         self.cost_model = cost_model
         self.gmin = gmin #cost offset 
+        self.reset_running_mean()
+
+    def reset_running_mean(self) -> None:
+        """Reset the per-k running means of the regularised cost used to normalise the weights."""
+        self.running_mean_g = {}
+        self.num_samples_seen = {}
+
+    def _update_running_mean(self, k: float, g: np.ndarray) -> None:
+        n_batch = len(g)
+        if n_batch == 0:
+            return
+        n = self.num_samples_seen.get(k, 0) + n_batch
+        batch_mean = float(np.mean(g, dtype=np.float64))
+        mean = self.running_mean_g.get(k, batch_mean)
+        self.running_mean_g[k] = mean + (batch_mean - mean) * (n_batch / n)
+        self.num_samples_seen[k] = n
 
     @allow_batch_size
     def sample(self, batch_shape: Shape, k: float | np.ndarray | list = 1.0, cost_aware: bool = True, **kwargs) -> dict[str, np.ndarray]:
@@ -141,8 +157,11 @@ class CostAwareSimulator(Simulator):
         """
         return np.maximum(self.gmin, (cost+self.gmin)**k)
 
-    def compute_weights_per_k(self, theta: np.ndarray, k: float) -> np.ndarray:
+    def compute_weights_per_k(self, theta: np.ndarray, k: float, stage: str = "inference") -> np.ndarray:
         """Compute importance weights for samples using a scalar k.
+
+        The weights are ``g(c(theta)) / mean_k``, where ``mean_k`` is the running mean of ``g`` over all
+        training samples for this ``k`` seen so far, so the weights average to about 1.
 
         Parameters
         ----------
@@ -150,25 +169,53 @@ class CostAwareSimulator(Simulator):
             The parameter values sampled.
         k : float
             Power factor for cost regularisation.
+        stage : str, optional
+            If ``"training"``, the running mean for ``k`` is first updated with these samples. Otherwise
+            the stored mean is used unchanged, falling back to the mean of these samples if no training
+            samples have been seen for ``k``. Default is ``"inference"``.
 
         Returns
         -------
         weights : np.ndarray
             Importance weights for the samples.
         """
+        if len(theta) == 0:
+            return np.array([])
+
         costs = self.cost_model(theta)
 
         g_accepted = self.regularise_cost(costs, k=k)
 
-        return g_accepted / np.sum(g_accepted) if len(g_accepted) > 0 else np.array([])
+        k = float(k)
+        if stage == "training":
+            self._update_running_mean(k, g_accepted)
 
-    def compute_weights(self, accepted_samples: dict[str, np.ndarray]) -> np.ndarray:
+        mean_g = self.running_mean_g.get(k)
+        if mean_g is None:
+            mean_g = np.mean(g_accepted)
+
+        return g_accepted / mean_g
+
+    def compute_weights(self, accepted_samples: dict[str, np.ndarray], stage: str = "inference") -> np.ndarray:
         """Compute importance weights for the accepted samples.
+
+        Pass ``stage="training"`` only for training samples, so that the running means used to
+        normalise the weights are not affected by validation or test data. For offline training, call
+        this once on the full training set. For online training, call it on every batch from an
+        augmentation:
+
+        >>> def add_weights(batch):
+        ...     batch["weights"] = simulator.compute_weights(batch, stage="training").reshape(-1, 1)
+        ...     return batch
+        >>> workflow.fit_online(..., augmentations=add_weights)
 
         Parameters
         ----------
         accepted_samples : dict of str to np.ndarray
             A dictionary containing 'theta' (or 'parameters') and 'k' arrays.
+        stage : str, optional
+            ``"training"`` updates the per-k running means before computing the weights. Any other value
+            only reads them. Default is ``"inference"``.
 
         Returns
         -------
@@ -191,7 +238,7 @@ class CostAwareSimulator(Simulator):
         for k in distinct_ks:
             mask = (k_vals == k)
             theta_k = theta[mask]
-            weights[mask] = self.compute_weights_per_k(theta_k, k)
+            weights[mask] = self.compute_weights_per_k(theta_k, k, stage=stage)
 
         return weights
 
